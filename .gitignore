@@ -1,0 +1,11 @@
+# Secrets and generated state — never commit.
+.env
+docker/.env
+*.archive.gz
+
+# Editors
+.idea/
+.vscode/
+
+# macOS
+.DS_Store
