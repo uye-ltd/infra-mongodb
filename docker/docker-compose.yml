@@ -1,0 +1,90 @@
+name: infra-mongodb  # explicit project name pins volume/network names regardless of checkout directory
+
+services:
+  mongodb:
+    # Our own wrapper image (FROM docker.io/mongo) — built + cosign-signed in CI. build: is used
+    # only for local development; on the server `make up` pulls the signed GHCR image.
+    #
+    # mongod is started and upgraded only through infra-ansible (playbooks/mongodb.yml,
+    # `-e mongodb_upgrade=true`); the release executor manages `mongo-backup` only. mongod
+    # restarts are deliberate, not a side effect of a push to main.
+    image: ghcr.io/uye-ltd/mongodb:latest
+    build:
+      context: ./mongodb
+    container_name: mongodb
+    restart: unless-stopped
+    # --auth + --replSet requires an internal-auth keyFile, even for a single member:
+    #   "BadValue: security.keyFile is required when authorization is enabled with replica sets"
+    # mongod exits 2 without it. The keyfile lives in a named volume populated by `make keyfile`.
+    #
+    # The upstream entrypoint strips --replSet from the temporary mongod it runs to create the
+    # root user, so MONGO_INITDB_ROOT_* works here despite the replica set being uninitiated at
+    # that point. rs.initiate() is a separate one-time step: `make init`.
+    command:
+      - --replSet
+      - rs0
+      - --auth
+      - --keyFile
+      - /etc/mongo-keyfile/keyfile
+      - --bind_ip_all
+    environment:
+      # Consumed ONLY on first init (empty /data/db). After that the credentials live in the
+      # database itself; changing these values here does not rotate anything. On the server the
+      # root password lives in /etc/uye-deploy/secrets/mongodb.env.
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:-root}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-}
+    volumes:
+      - mongo-data:/data/db
+      - mongo-configdb:/data/configdb
+      - mongo-keyfile:/etc/mongo-keyfile:ro
+    healthcheck:
+      # `ping` is one of the few commands mongod answers before authentication, so this needs
+      # no credentials. It reports "mongod is up", not "the replica set has a primary".
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - mongo-net
+
+  mongo-backup:
+    # The executor-managed service. Every push to main rebuilds + signs this image; the
+    # infra-ansible executor verifies the signature and runs `up -d --no-deps mongo-backup`,
+    # leaving mongod untouched.
+    #
+    # It must declare NO host bind mounts: archives go to a named volume; credentials arrive
+    # via docker/.env or the executor's environment.
+    image: ghcr.io/uye-ltd/mongodb:latest
+    build:
+      context: ./mongodb
+    entrypoint: ["/usr/local/bin/backup.sh"]
+    container_name: mongo-backup
+    restart: unless-stopped
+    environment:
+      MONGO_HOST: mongodb:27017
+      MONGO_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:-root}
+      MONGO_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-7}
+    volumes:
+      - mongo-backups:/backups
+    depends_on:
+      - mongodb
+    networks:
+      - mongo-net
+
+volumes:
+  mongo-data:
+  mongo-configdb:
+  mongo-backups:
+  mongo-keyfile:
+    # Explicitly named because scripts/keyfile.sh populates it by name, before any container
+    # that mounts it exists. Compose's default `<project>_<volume>` naming would still be
+    # stable, but naming it here makes the script's reference obvious rather than derived.
+    name: infra-mongodb-keyfile
+
+networks:
+  mongo-net:
+    name: mongo-net
+    driver: bridge

@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'docker/**'
+      - 'mongodb/**'
+      - 'scripts/**'
+      - '.github/workflows/**'
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+
+      - name: Validate Compose file
+        # `config` fully parses/interpolates the compose file and errors on anything invalid.
+        run: docker compose -f docker/docker-compose.yml config >/dev/null
+
+      - name: Validate user specs
+        # The password key is derived from the filename and the executor requires it to equal the
+        # spec's "user" field. A mismatch only surfaces at deploy time, so catch it here.
+        run: |
+          shopt -s nullglob   # the directory is legitimately empty before any user is declared
+          status=0
+          for f in mongodb/users/*.json; do
+            jq empty "$f" || { status=1; continue; }
+            name=$(basename "$f" .json)
+            user=$(jq -r '.user' "$f")
+            if [ "$name" != "$user" ]; then
+              echo "::error file=$f::filename stem '$name' != user field '$user'"
+              status=1
+            fi
+            jq -e '.db and (.roles | type == "array" and length > 0)' "$f" >/dev/null \
+              || { echo "::error file=$f::spec needs a 'db' and a non-empty 'roles' array"; status=1; }
+          done
+          exit $status
+
+      - name: Shellcheck
+        run: shellcheck scripts/*.sh docker/mongodb/backup.sh
+
+  build:
+    name: Build, push, and sign mongodb image
+    needs: validate
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write   # required for cosign OIDC keyless signing
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+
+      - name: Log in to GHCR
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121  # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: sigstore/cosign-installer@cad07c2e89fa2edd6e2d7bab4c1aa38e53f76003  # v4.1.1
+        with:
+          cosign-release: 'v2.6.5'
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: docker/mongodb
+          file: docker/mongodb/Dockerfile
+          tags: |
+            ghcr.io/uye-ltd/mongodb:latest
+            ghcr.io/uye-ltd/mongodb:${{ github.sha }}
+          push: true
+          provenance: false
+          sbom: false
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Sign image
+        run: |
+          cosign sign --yes \
+            --registry-username "${{ github.actor }}" \
+            --registry-password "${{ secrets.GITHUB_TOKEN }}" \
+            "ghcr.io/uye-ltd/mongodb@${{ steps.build.outputs.digest }}"
